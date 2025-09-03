@@ -1,0 +1,724 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Cold Email Automation – Dashboard</title>
+
+  <!-- Tailwind -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- React + Babel -->
+  <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    /* ============================
+       🔌 Configure your webhooks
+       ============================ */
+    const WEBHOOK_GET    = "http://localhost:5678/webhook/proposal-four"; // array or single object or wrapped (data/items/records/result)
+    const WEBHOOK_PATCH  = "http://localhost:5678/webhook/proposal-four"; // accepts {campaign_id, ...fields}
+    const WEBHOOK_DELETE = "http://localhost:5678/webhook/proposal-four"; // accepts {campaign_id}
+
+    /* ============================
+       💾 Persistence (localStorage)
+       ============================ */
+    const STORAGE_KEY = "cea_submissions";
+
+    const loadCache = () => {
+      try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]"); }
+      catch { return []; }
+    };
+    const saveCache = (items) => {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(items)); } catch {}
+    };
+
+    const dedupeById = (list) =>
+      Array.from(new Map(list.map(i => [i.campaign_id, i])).values());
+
+    const mergeByIdAppendOnly = (oldList, newList) => {
+      const map = new Map(oldList.map(i => [i.campaign_id, i]));
+      for (const n of newList) if (!map.has(n.campaign_id)) map.set(n.campaign_id, n);
+      return Array.from(map.values());
+    };
+
+    /* ============================
+       🧰 UI helpers
+       ============================ */
+    const parseJSONSafe = (maybeJSON, fallback) => { try { if (typeof maybeJSON === "string") return JSON.parse(maybeJSON); return maybeJSON ?? fallback; } catch { return fallback; } };
+    const cx = (...c) => c.filter(Boolean).join(" ");
+    const StatusBadge = ({ status, onClick }) => {
+      const map = {
+        approved: "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30",
+        "for approval": "bg-amber-500/15 text-amber-300 ring-1 ring-amber-500/30",
+        "changes requested": "bg-rose-500/15 text-rose-300 ring-1 ring-rose-500/30",
+        draft: "bg-slate-500/15 text-slate-300 ring-1 ring-slate-500/30",
+      };
+      return (
+        <button
+          type="button"
+          onClick={onClick}
+          title="Click to cycle status"
+          className={cx(
+            "px-2 py-1 rounded-full text-xs font-medium select-none",
+            "transition-colors duration-150",
+            onClick ? "cursor-pointer hover:opacity-90" : "",
+            map[status] || map.draft
+          )}
+        >
+          {status}
+        </button>
+      );
+    };
+    const Tag = ({ children }) => <span className="px-2 py-1 rounded-md text-xs bg-slate-700/60 border border-slate-600/60">{children}</span>;
+    const Card = ({ title, actions, children }) => (
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-semibold text-slate-200">{title}</h3>
+          {actions}
+        </div>
+        {children}
+      </div>
+    );
+
+    /* ============================
+       🧾 Parsing text DATA -> object
+       ============================ */
+    const splitSection = (txt, start, end) => {
+      const sIdx = txt.indexOf(start);
+      if (sIdx === -1) return "";
+      const from = sIdx + start.length;
+      const eIdx = end ? txt.indexOf(end, from) : -1;
+      return (eIdx === -1 ? txt.slice(from) : txt.slice(from, eIdx)).trim();
+    };
+
+    const getLineVal = (txt, label) => {
+      const re = new RegExp(`^${label}:\\s*(.*)$`, "mi");
+      const m = txt.match(re);
+      return m ? m[1].trim() : "";
+    };
+
+    const toList = (s) => s ? s.split(",").map(x => x.trim()).filter(Boolean) : [];
+
+    const parseSequenceBlocks = (txt) => {
+      const blocks = [];
+      const re = /Step\s+(\d+)\s*·\s*Send after\s+(\d+)\s+day\(s\)\s*[\r\n]+Subject:\s*(.*)\s*[\r\n]+Body:\s*([\s\S]*?)(?=(?:\nStep\s+\d+|\nAPOLLO FILTERS|\n?$))/g;
+      let m;
+      while ((m = re.exec(txt)) !== null) {
+        blocks.push({
+          step: Number(m[1]),
+          delay_days: Number(m[2]),
+          subject: (m[3] || "").trim(),
+          body: (m[4] || "").trim(),
+        });
+      }
+      return blocks;
+    };
+
+    const parseTextRecord = ({ ID, DATA }) => {
+      const whole = DATA || "";
+      const company     = getLineVal(whole, "Company");
+      const website     = getLineVal(whole, "Website");
+      const contact     = getLineVal(whole, "Contact");
+      const status      = getLineVal(whole, "Status") || "for approval";
+      const created     = getLineVal(whole, "Created");
+      const campIdLine  = getLineVal(whole, "Campaign ID");
+      const rowNumber   = getLineVal(whole, "Row");
+      const campaign_id = campIdLine || ID;
+
+      const offer       = getLineVal(whole, "Offer");
+      const icp_notes   = getLineVal(whole, "ICP Notes");
+      const tone        = getLineVal(whole, "Tone");
+      const constraints = getLineVal(whole, "Constraints");
+      const notes       = getLineVal(whole, "Internal Notes");
+
+      const regions         = toList(getLineVal(whole, "Regions"));
+      const industries      = toList(getLineVal(whole, "Industries"));
+      const company_sizes   = toList(getLineVal(whole, "Company Sizes"));
+      const job_titles      = toList(getLineVal(whole, "Job Titles"));
+      const freeEmailRaw    = getLineVal(whole, "Exclude Free Email Domains");
+      const competitors     = toList(getLineVal(whole, "Competitors to Exclude"));
+      const avoidWords      = toList(getLineVal(whole, "Keywords to Avoid"));
+      const freeEmailBool   = /^(yes|true|1)$/i.test(freeEmailRaw);
+
+      const strategy_md = splitSection(whole, "STRATEGY", "SEQUENCE META").trim();
+
+      const seq_primary_cta        = getLineVal(whole, "Primary CTA");
+      const seq_meeting_link       = getLineVal(whole, "Meeting Link");
+      const seq_steps              = Number(getLineVal(whole, "Total Steps") || "0");
+      const seq_first_delay_days   = Number(getLineVal(whole, "First Delay (days)") || "0");
+
+      const stepsText = splitSection(whole, "SEQUENCE STEPS", "APOLLO FILTERS");
+      const sequence  = parseSequenceBlocks(stepsText);
+
+      const apollo = {
+        geo: regions,
+        industries,
+        company_sizes,
+        job_titles,
+        exclusions: {
+          free_email_domains: freeEmailBool,
+          competitors,
+          keywords_to_avoid: avoidWords,
+        }
+      };
+
+      return {
+        row_number: rowNumber ? Number(rowNumber) : undefined,
+        campaign_id,
+        status,
+        created_at: created,
+        company,
+        contact_email: contact,
+        website,
+        offer,
+        icp_notes,
+        tone,
+        constraints,
+        geo: JSON.stringify(regions),
+        industry: JSON.stringify(industries),
+        company_sizes: JSON.stringify(company_sizes),
+        job_titles: JSON.stringify(job_titles),
+        exclude_free_email_domains: freeEmailBool ? "Yes" : "No",
+        competitors_exclude: JSON.stringify(competitors),
+        keywords_avoid: JSON.stringify(avoidWords),
+        seq_steps: seq_steps || sequence.length || 0,
+        seq_first_delay_days,
+        seq_primary_cta: seq_primary_cta || "",
+        seq_meeting_link: seq_meeting_link || "",
+        notes,
+        strategy_md,
+        apollo_filters_json: JSON.stringify(apollo),
+        sequence_json: JSON.stringify(sequence),
+      };
+    };
+
+    const normalizeFetched = (arr) => {
+      if (!Array.isArray(arr)) return [];
+      return arr.map(x => {
+        if (x && (x.campaign_id || x.company)) return x;
+        if (x && x.ID && x.DATA) return parseTextRecord(x);
+        return null;
+      }).filter(Boolean);
+    };
+
+    // Robustly turn any payload into an array (handles single objects)
+    const coerceArray = (payload) => {
+      if (payload == null) return [];
+      if (Array.isArray(payload)) return payload;
+      if (typeof payload === "string") {
+        try { return coerceArray(JSON.parse(payload)); } catch { return []; }
+      }
+      const wrappers = ["data", "items", "records", "result"];
+      for (const k of wrappers) {
+        if (k in payload) {
+          const v = payload[k];
+          if (Array.isArray(v)) return v;
+          if (v && typeof v === "object") return [v];
+          if (typeof v === "string") try { return coerceArray(JSON.parse(v)); } catch {}
+        }
+      }
+      const looksLikeRecord =
+        typeof payload === "object" &&
+        ("campaign_id" in payload || "ID" in payload || "company" in payload || "row_number" in payload);
+      if (looksLikeRecord) return [payload];
+      const firstArr = Object.values(payload).find(v => Array.isArray(v));
+      if (firstArr) return firstArr;
+      const firstObj = Object.values(payload).find(v => v && typeof v === "object");
+      return firstObj ? [firstObj] : [];
+    };
+
+    /* ============================
+       🧾 Strategy renderer (no **, proper headings)
+       ============================ */
+    function StrategyView({ text, company }) {
+      const content = (text || "").replaceAll("{{company}}", company || "");
+      const lines = content.split(/\r?\n/);
+      const out = [];
+      let list = [];
+      const flushList = () => {
+        if (!list.length) return;
+        out.push(
+          <ul key={"ul-" + out.length} className="list-disc pl-6 space-y-1 mt-2">
+            {list.map((li, idx) => <li key={idx} className="text-sm leading-relaxed">{li}</li>)}
+          </ul>
+        );
+        list = [];
+      };
+      lines.forEach((raw, i) => {
+        const line = raw.trim();
+        if (!line) { flushList(); out.push(<div key={"sp-" + i} className="h-2" />); return; }
+        if (/^###\s+/.test(line)) {
+          flushList();
+          out.push(<h4 key={"h-" + i} className="text-base font-semibold mt-4">{line.replace(/^###\s+/, "")}</h4>);
+          return;
+        }
+        const boldField = line.match(/^\*\*([^*]+)\*\*:\s*(.*)$/);
+        if (boldField) {
+          flushList();
+          out.push(
+            <div key={"bf-" + i} className="mt-2 text-sm">
+              <span className="font-semibold">{boldField[1]}:</span> {boldField[2]}
+            </div>
+          );
+          return;
+        }
+        if (/^[-•]\s+/.test(line)) { list.push(line.replace(/^[-•]\s+/, "").replace(/\*\*/g, "")); return; }
+        flushList();
+        out.push(<p key={"p-" + i} className="mt-2 text-sm leading-relaxed">{line.replace(/\*\*/g, "")}</p>);
+      });
+      flushList();
+      return <div>{out}</div>;
+    }
+
+    /* ============================
+       📦 Drawer
+       ============================ */
+    function Drawer({ open, onClose, item, onApprove, onRequestChanges, onDelete, onUpdateMeetingLink }) {
+      if (!open || !item) return null;
+      const apollo   = parseJSONSafe(item.apollo_filters_json, {});
+      const sequence = parseJSONSafe(item.sequence_json, []);
+      const [link, setLink] = React.useState(item.seq_meeting_link || "");
+      React.useEffect(() => setLink(item.seq_meeting_link || ""), [item.seq_meeting_link]);
+
+      return (
+        <div className="fixed inset-0 z-50">
+          <div className="absolute inset-0 bg-black/60" onClick={onClose} />
+          <div className="absolute right-0 top-0 h-full w-full sm:w-[720px] bg-slate-950 border-l border-slate-800 overflow-y-auto">
+            <div className="p-6">
+              <div className="flex items-start justify-between gap-4">
+                <div>
+                  <h2 className="text-xl font-semibold">{item.company}</h2>
+                  <div className="mt-2 flex items-center gap-2 text-sm text-slate-400">
+                    <StatusBadge status={item.status} /><span>•</span>
+                    <span>Created: {item.created_at}</span><span>•</span>
+                    <span className="font-mono">{item.campaign_id}</span>
+                  </div>
+                </div>
+                <button onClick={onClose} className="text-slate-400 hover:text-slate-200">✕</button>
+              </div>
+
+              <div className="mt-6 grid md:grid-cols-3 gap-4">
+                <Card title="Overview">
+                  <div className="space-y-2 text-sm">
+                    <div><span className="text-slate-400">Contact: </span>{item.contact_email}</div>
+                    <div><span className="text-slate-400">Website: </span>{item.website}</div>
+                    <div><span className="text-slate-400">Tone: </span>{item.tone}</div>
+                    <div><span className="text-slate-400">Primary CTA: </span>{item.seq_primary_cta}</div>
+                    <div><span className="text-slate-400">Steps: </span>{item.seq_steps}</div>
+                  </div>
+                </Card>
+                <Card title="Meeting Link" actions={
+                  <button onClick={() => onUpdateMeetingLink(link)} className="text-xs px-2 py-1 rounded-md bg-sky-600 hover:bg-sky-500">Save</button>
+                }>
+                  <input value={link} onChange={(e)=>setLink(e.target.value)} className="w-full bg-slate-900 border border-slate-700 rounded-md px-3 py-2 text-sm" placeholder="https://cal.com/..."/>
+                  {link && <a href={link} target="_blank" rel="noreferrer" className="mt-2 inline-block text-sky-400 text-sm hover:underline">Open link ↗</a>}
+                </Card>
+                <Card title="Actions">
+                  <div className="flex flex-wrap gap-2">
+                    <button onClick={onApprove} className="px-3 py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-sm">Approve</button>
+                    <button onClick={onRequestChanges} className="px-3 py-2 rounded-md bg-rose-600 hover:bg-rose-500 text-sm">Request changes</button>
+                    <button onClick={onDelete} className="px-3 py-2 rounded-md bg-slate-700 hover:bg-slate-600 text-sm">Delete</button>
+                  </div>
+                </Card>
+              </div>
+
+              <div className="mt-6 grid md:grid-cols-2 gap-4">
+                <Card title="ICP & Constraints">
+                  <div className="space-y-3 text-sm">
+                    <div><span className="text-slate-400">Offer: </span>{item.offer}</div>
+                    <div><span className="text-slate-400">ICP notes: </span>{item.icp_notes}</div>
+                    <div><span className="text-slate-400">Constraints: </span>{item.constraints}</div>
+                    <div className="flex flex-wrap gap-2 pt-1">
+                      {parseJSONSafe(item.geo, []).map((g,i)=><Tag key={`g-${i}`}>{g}</Tag>)}
+                      {parseJSONSafe(item.industry, []).map((g,i)=><Tag key={`i-${i}`}>{g}</Tag>)}
+                      {parseJSONSafe(item.company_sizes, []).map((g,i)=><Tag key={`s-${i}`}>{g}</Tag>)}
+                      {parseJSONSafe(item.job_titles, []).slice(0,6).map((g,i)=><Tag key={`t-${i}`}>{g}</Tag>)}
+                    </div>
+                  </div>
+                </Card>
+                <Card title="Apollo Filters">
+                  <pre className="bg-slate-950/60 border border-slate-800 p-3 rounded-lg text-xs overflow-auto max-h-56 whitespace-pre-wrap">
+                    {JSON.stringify(parseJSONSafe(item.apollo_filters_json, {}), null, 2)}
+                  </pre>
+                </Card>
+              </div>
+
+              <div className="mt-6">
+                <Card title="Strategy">
+                  <StrategyView text={item.strategy_md} company={item.company} />
+                </Card>
+              </div>
+
+              <div className="mt-6">
+                <Card title="Email Sequence">
+                  <div className="space-y-4">
+                    {parseJSONSafe(item.sequence_json, []).map((s, idx) => (
+                      <div key={idx} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+                        <div className="flex items-center justify-between gap-4">
+                          <div className="text-sm text-slate-400">Step {s.step} • Delay {s.delay_days} day(s)</div>
+                          <div className="text-xs px-2 py-1 rounded-md bg-slate-800 border border-slate-700">Subject</div>
+                        </div>
+                        <div className="mt-1 font-medium">{(s.subject || "").replaceAll("{{company}}", item.company)}</div>
+                        <div className="mt-3 text-sm whitespace-pre-wrap leading-relaxed">{s.body}</div>
+                      </div>
+                    ))}
+                  </div>
+                </Card>
+              </div>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    /* ============================
+       📋 Submissions table
+       ============================ */
+    function Submissions({ items, setItems, api }) {
+      const [query, setQuery] = React.useState("");
+      const [status, setStatus] = React.useState("all");
+      const [selected, setSelected] = React.useState(null);
+      const [busyId, setBusyId] = React.useState(null);
+
+      const filtered = React.useMemo(() =>
+        items.filter(i => {
+          const q = query.toLowerCase();
+          const matchesQ = !q || [i.company, i.campaign_id, i.contact_email].some(f => (f||"").toLowerCase().includes(q));
+          const matchesS = status === "all" || i.status === status;
+          return matchesQ && matchesS;
+        }), [query, status, items]);
+
+      // keep UI + cache in sync, and keep Drawer in sync if open
+      const setItemsAndMaybeSelected = (updater, selectedId) => {
+        setItems(prev => {
+          const next = typeof updater === "function" ? updater(prev) : updater;
+          saveCache(next);
+          if (selectedId) {
+            const updated = next.find(x => x.campaign_id === selectedId);
+            if (updated) setSelected(updated);
+          }
+          return next;
+        });
+      };
+
+      const STATUS_ORDER = ["for approval", "approved", "changes requested", "draft"];
+
+      const cycleStatus = async (id) => {
+        const current = items.find(i => i.campaign_id === id)?.status || "for approval";
+        const idx = STATUS_ORDER.indexOf(current);
+        const nextStatus = STATUS_ORDER[(idx + 1) % STATUS_ORDER.length];
+
+        // Optimistic UI
+        setItemsAndMaybeSelected(prev => prev.map(i => i.campaign_id === id ? { ...i, status: nextStatus } : i), id);
+
+        // Patch in background; rollback if fails
+        setBusyId(id);
+        try {
+          const res = await fetch(WEBHOOK_PATCH, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ campaign_id: id, status: nextStatus })
+          });
+          if (!res.ok) throw new Error("PATCH failed");
+        } catch {
+          // rollback
+          setItemsAndMaybeSelected(prev => prev.map(i => i.campaign_id === id ? { ...i, status: current } : i), id);
+          alert("Failed to update status on server.");
+        } finally {
+          setBusyId(null);
+        }
+      };
+
+      const updateMeeting = async (id, link) => {
+        setBusyId(id);
+        try {
+          await fetch(WEBHOOK_PATCH, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ campaign_id: id, seq_meeting_link: link })
+          });
+          setItemsAndMaybeSelected(prev => prev.map(i => i.campaign_id === id ? { ...i, seq_meeting_link: link } : i), id);
+        } finally { setBusyId(null); }
+      };
+
+      const destroy = async (id) => {
+        if (!confirm("Delete this submission? This cannot be undone.")) return;
+        // Optimistic remove from UI + cache + close drawer
+        setItemsAndMaybeSelected(prev => prev.filter(i => i.campaign_id !== id));
+        setSelected(null);
+        // Try DELETE, then POST fallback
+        const body = JSON.stringify({ campaign_id: id });
+        try {
+          const resDel = await fetch(WEBHOOK_DELETE, { method: "DELETE", headers: { "Content-Type": "application/json" }, body });
+          if (!resDel.ok) await fetch(WEBHOOK_DELETE, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+        } catch { /* ignore; UI already updated */ }
+      };
+
+      return (
+        <div className="space-y-4">
+          <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+            <div className="text-lg font-semibold">Submissions</div>
+            <div className="flex gap-2">
+              <input value={query} onChange={(e)=>setQuery(e.target.value)} placeholder="Search company, ID, email"
+                     className="w-64 bg-slate-900 border border-slate-700 rounded-md px-3 py-2 text-sm" />
+              <select value={status} onChange={(e)=>setStatus(e.target.value)}
+                      className="bg-slate-900 border border-slate-700 rounded-md px-3 py-2 text-sm">
+                <option value="all">All statuses</option>
+                <option value="for approval">for approval</option>
+                <option value="approved">approved</option>
+                <option value="changes requested">changes requested</option>
+                <option value="draft">draft</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="overflow-hidden rounded-2xl border border-slate-800">
+            <table className="min-w-full text-sm">
+              <thead className="bg-slate-900/70">
+                <tr className="text-left text-slate-300">
+                  <th className="px-4 py-3">Company</th>
+                  <th className="px-4 py-3">Created</th>
+                  <th className="px-4 py-3">Status</th>
+                  <th className="px-4 py-3">Steps</th>
+                  <th className="px-4 py-3">Primary CTA</th>
+                  <th className="px-4 py-3">ID</th>
+                  <th className="px-4 py-3">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filtered.map((i) => (
+                  <tr key={i.campaign_id} className="border-t border-slate-800 hover:bg-slate-900/40">
+                    <td className="px-4 py-3 font-medium">{i.company}</td>
+                    <td className="px-4 py-3 text-slate-400">{i.created_at}</td>
+                    <td className="px-4 py-3">
+                      <StatusBadge
+                        status={i.status}
+                        onClick={() => cycleStatus(i.campaign_id)}
+                      />
+                    </td>
+                    <td className="px-4 py-3">{i.seq_steps}</td>
+                    <td className="px-4 py-3">{i.seq_primary_cta}</td>
+                    <td className="px-4 py-3 font-mono text-[11px]">{i.campaign_id}</td>
+                    <td className="px-4 py-3">
+                      <div className="flex flex-wrap gap-2">
+                        <button onClick={() => setSelected(i)} className="px-2 py-1 rounded-md bg-slate-700 hover:bg-slate-600 text-xs">Open</button>
+                        <a className="px-2 py-1 rounded-md bg-sky-700 hover:bg-sky-600 text-xs" href={i.seq_meeting_link} target="_blank" rel="noreferrer">Meeting</a>
+                        <button disabled={busyId===i.campaign_id} onClick={() => destroy(i.campaign_id)} className="px-2 py-1 rounded-md bg-slate-800 hover:bg-slate-700 text-xs">
+                          {busyId===i.campaign_id ? "Deleting…" : "Delete"}
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+                {!filtered.length && (
+                  <tr><td colSpan="7" className="px-4 py-10 text-center text-slate-500">No submissions match your filters.</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <Drawer
+            open={!!selected}
+            onClose={() => setSelected(null)}
+            item={selected}
+            onApprove={() => {
+              // set to approved fast + patch
+              const id = selected.campaign_id;
+              setItems(prev => { const next = prev.map(i => i.campaign_id === id ? { ...i, status: "approved" } : i); saveCache(next); return next; });
+              (async () => {
+                try { await fetch(WEBHOOK_PATCH, { method:"PATCH", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ campaign_id:id, status:"approved" }) }); }
+                catch {}
+              })();
+              setSelected(s => ({ ...s, status: "approved" }));
+            }}
+            onRequestChanges={() => {
+              const id = selected.campaign_id;
+              setItems(prev => { const next = prev.map(i => i.campaign_id === id ? { ...i, status: "changes requested" } : i); saveCache(next); return next; });
+              (async () => {
+                try { await fetch(WEBHOOK_PATCH, { method:"PATCH", headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ campaign_id:id, status:"changes requested" }) }); }
+                catch {}
+              })();
+              setSelected(s => ({ ...s, status: "changes requested" }));
+            }}
+            onDelete={() => destroy(selected.campaign_id)}
+            onUpdateMeetingLink={(link) => updateMeeting(selected.campaign_id, link)}
+          />
+        </div>
+      );
+    }
+
+    /* ============================
+       🏠 Home cards
+       ============================ */
+    function Home({ items }) {
+      const total = items.length;
+      const forApproval = items.filter(i => i.status === "for approval").length;
+      const approved = items.filter(i => i.status === "approved").length;
+      const avgSteps = items.length ? Math.round((items.reduce((a,c)=>a+(c.seq_steps||0),0)/items.length)*10)/10 : 0;
+
+      return (
+        <div className="space-y-6">
+          <div className="grid md:grid-cols-4 gap-4">
+            <Card title="Total submissions"><div className="text-3xl font-semibold">{total}</div><div className="text-xs text-slate-400 mt-1">Across all statuses</div></Card>
+            <Card title="For approval"><div className="text-3xl font-semibold">{forApproval}</div><div className="text-xs text-amber-300/80 mt-1">Waiting for review</div></Card>
+            <Card title="Approved"><div className="text-3xl font-semibold">{approved}</div><div className="text-xs text-emerald-300/80 mt-1">Ready to launch</div></Card>
+            <Card title="Avg. steps per sequence"><div className="text-3xl font-semibold">{avgSteps}</div><div className="text-xs text-slate-400 mt-1">Based on all campaigns</div></Card>
+          </div>
+
+          <div className="grid lg:grid-cols-3 gap-4">
+            <Card title="Recent submission">
+              {items.length ? (
+                <div className="text-sm">
+                  <div className="font-medium">{items[0].company}</div>
+                  <div className="text-slate-400">{items[0].created_at} • <StatusBadge status={items[0].status} /></div>
+                  <div className="mt-3 text-slate-300">Primary CTA: {items[0].seq_primary_cta}</div>
+                  <div className="mt-1 text-slate-400">Contact: {items[0].contact_email}</div>
+                  <div className="mt-1 text-slate-400">Steps: {items[0].seq_steps}</div>
+                </div>
+              ) : (<div className="text-slate-500 text-sm">No data yet.</div>)}
+            </Card>
+            <Card title="Top filters at a glance">
+              {items.length ? (
+                <div className="flex flex-wrap gap-2">
+                  {parseJSONSafe(items[0].geo, []).slice(0,6).map((g,i)=><Tag key={`g-${i}`}>{g}</Tag>)}
+                  {parseJSONSafe(items[0].industry, []).slice(0,4).map((g,i)=><Tag key={`i-${i}`}>{g}</Tag>)}
+                  {parseJSONSafe(items[0].company_sizes, []).slice(0,3).map((g,i)=><Tag key={`s-${i}`}>{g}</Tag>)}
+                </div>
+              ) : (<div className="text-slate-500 text-sm">—</div>)}
+            </Card>
+            <Card title="Notes"><div className="text-sm whitespace-pre-wrap text-slate-300">{items[0]?.notes || "—"}</div></Card>
+          </div>
+        </div>
+      );
+    }
+
+    /* ============================
+       🌐 API wrapper
+       ============================ */
+    function useAPI() {
+      const patch = async (id, body) => {
+        const res = await fetch(WEBHOOK_PATCH, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ campaign_id: id, ...body })
+        });
+        if (!res.ok) throw new Error("PATCH failed");
+        return res.json().catch(()=> ({}));
+      };
+
+      const destroy = async (id) => {
+        const body = JSON.stringify({ campaign_id: id });
+        try {
+          const resDel = await fetch(WEBHOOK_DELETE, { method: "DELETE", headers: { "Content-Type": "application/json" }, body });
+          if (resDel.ok) return true;
+          const resPost = await fetch(WEBHOOK_DELETE, { method: "POST", headers: { "Content-Type": "application/json" }, body });
+          return resPost.ok;
+        } catch { return false; }
+      };
+
+      const load = async () => {
+        const res = await fetch(WEBHOOK_GET, { method: "GET" });
+        const text = await res.text();
+        let payload = null;
+        try { payload = JSON.parse(text); } catch { payload = text; }
+        const arr = coerceArray(payload);
+        const normalized = normalizeFetched(arr);
+        if (!res.ok) throw new Error("GET failed");
+        return normalized;
+      };
+
+      return { load, patch, destroy };
+    }
+
+    /* ============================
+       🧠 App
+       ============================ */
+    function App() {
+      const api = useAPI();
+      const [items, setItems] = React.useState(() => dedupeById(loadCache()));
+      const [tab, setTab] = React.useState("home");
+      const [fetching, setFetching] = React.useState(false);
+      const [error, setError] = React.useState("");
+
+      const fetchNow = async () => {
+        setFetching(true);
+        setError("");
+        try {
+          const list = await api.load();
+          setItems(prev => {
+            const next = mergeByIdAppendOnly(prev, list);
+            saveCache(next);
+            return next;
+          });
+          setTab("submissions");
+        } catch (e) {
+          setError("Fetch failed. Check webhook URL / CORS / n8n status.");
+        } finally {
+          setFetching(false);
+        }
+      };
+
+      return (
+        <div className="min-h-screen bg-gradient-to-b from-slate-950 via-slate-950 to-slate-900 text-slate-100">
+          <header className="border-b border-slate-800 bg-slate-950/60 backdrop-blur sticky top-0 z-40">
+            <div className="max-w-6xl mx-auto px-4 py-4 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="h-8 w-8 rounded-xl bg-sky-600/20 border border-sky-600/30 grid place-items-center">📧</div>
+                <div>
+                  <div className="text-sm text-slate-400">AI Agent for Cold Email</div>
+                  <h1 className="text-lg font-semibold">Operations Dashboard</h1>
+                </div>
+              </div>
+              <nav className="flex gap-2 items-center">
+                {[
+                  { key: "home", label: "Home" },
+                  { key: "submissions", label: "Submissions" },
+                ].map(t => (
+                  <button key={t.key} onClick={()=>setTab(t.key)}
+                    className={cx("px-3 py-2 rounded-lg text-sm border",
+                      tab===t.key ? "bg-slate-800 border-slate-700" : "bg-transparent border-transparent hover:bg-slate-900 hover:border-slate-800")}>
+                    {t.label}
+                  </button>
+                ))}
+                <span className="px-2 py-1 text-xs rounded-md bg-slate-800 border border-slate-700">
+                  Cached: {items.length}
+                </span>
+                <button
+                  onClick={fetchNow}
+                  disabled={fetching}
+                  className={cx(
+                    "px-3 py-2 rounded-lg text-sm border",
+                    fetching ? "bg-slate-800 border-slate-700 text-slate-300" : "bg-sky-700 border-sky-600 hover:bg-sky-600"
+                  )}
+                  title="Fetch from webhook and cache locally"
+                >
+                  {fetching ? "Fetching…" : "Fetch"}
+                </button>
+              </nav>
+            </div>
+          </header>
+
+          <main className="max-w-6xl mx-auto px-4 py-6">
+            {error && <div className="mb-4 text-rose-300 text-sm">{error}</div>}
+            {tab === "home" ? <Home items={items} /> : <Submissions items={items} setItems={setItems} api={api} />}
+          </main>
+
+          <footer className="border-t border-slate-800 text-xs text-slate-500 py-4">
+            <div className="max-w-6xl mx-auto px-4 flex items-center justify-between">
+              <span>© {new Date().getFullYear()} Cold Email Automation</span>
+              <span>Internal use • Client-facing form can link here</span>
+            </div>
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
